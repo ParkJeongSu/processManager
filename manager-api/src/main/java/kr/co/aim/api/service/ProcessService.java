@@ -26,12 +26,15 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.time.LocalDateTime;
+import java.util.concurrent.TimeUnit;
+import org.springframework.beans.factory.annotation.Value;
 
 @Service
 @RequiredArgsConstructor
@@ -44,6 +47,8 @@ public class ProcessService {
     private final ProcessStatusHistoryRepository processStatusHistoryRepository;
     private final ProcessStatusRepository processStatusRepository;
     private final ProcessInfoRepository processInfoRepository;
+    @Value("${control.group:false}")
+    private boolean isGroupControlEnabled;
 
     public List<ProcessStatusResponseDto> getProcessList() {
         List<ProcessStatusResponseDto> resultList = new ArrayList<>();
@@ -124,42 +129,99 @@ public class ProcessService {
         }
     }
 
-    /**
-     * 대상 프로세스 식별 (파일명 및 Java 프로세스 안전 대조)
-     */
     private boolean isTargetProcess(long pid, String expectedFileName) {
         if (pid <= 0 || StringUtils.isBlank(expectedFileName)) {
+            log.info("Invalid pid or expectedFileName: pid={}", pid);
             return false;
         }
 
         Optional<ProcessHandle> ph = ProcessHandle.of(pid);
         if (ph.isEmpty() || !ph.get().isAlive()) {
+            log.info("Process not alive or not found: pid={}", pid);
             return false;
         }
 
         ProcessHandle.Info info = ph.get().info();
         String target = expectedFileName.toLowerCase();
 
-        // 1. 전체 커맨드라인(인자 포함) 검사
+        // 1. ProcessHandle의 기본 커맨드라인 검사
         if (info.commandLine().isPresent()) {
-            if (info.commandLine().get().toLowerCase().contains(target)) {
+            String cmdLine = info.commandLine().get().toLowerCase();
+            if (cmdLine.contains(target)) {
+                return true;
+            }
+        } else {
+            // 2. Windows에서 commandLine이 비어있는 경우 PowerShell WMI/CIM으로 커맨드라인 보완 조회
+            String osCommandLine = getWindowsCommandLine(pid);
+            if (StringUtils.isNotBlank(osCommandLine) && osCommandLine.toLowerCase().contains(target)) {
+                log.info("Matched target [{}] via Windows PowerShell CommandLine for pid={}", target, pid);
                 return true;
             }
         }
 
-        // 2. 실행 바이너리 검사
+        // 3. 실행 바이너리(command) 검사
         if (info.command().isPresent()) {
             String command = info.command().get().toLowerCase();
             if (command.contains(target)) {
                 return true;
             }
-            // 3. .jar 파일인데 권한 문제로 commandLine을 못 가져온 경우 java.exe 검증으로 Fallback
-            if (target.endsWith(".jar") && command.contains("java.exe")) {
+
+            // 4. Fallback: target이 .jar 파일이거나 확장자가 없는 모듈명(예: wcs)이고, java/javaw 실행인 경우
+            boolean isJavaBinary = command.contains("java.exe") || command.contains("javaw.exe");
+            boolean isJarOrModule = target.endsWith(".jar") || !target.contains(".");
+
+            if (isJavaBinary && isJarOrModule) {
+                log.info("Fallback matched: Java process [{}] with target [{}] for pid={}", command, target, pid);
                 return true;
             }
         }
 
+        log.info("Process validation failed for pid={}, target={}", pid, target);
         return false;
+    }
+
+    /**
+     * Windows PowerShell을 통해 특정 PID의 전체 CommandLine 문자열을 조회합니다.
+     */
+    private String getWindowsCommandLine(long pid) {
+        // OS가 Windows가 아니면 즉시 null 반환
+        String osName = System.getProperty("os.name");
+        if (osName == null || !osName.toLowerCase().contains("win")) {
+            return null;
+        }
+
+        // Win32_Process에서 CommandLine 단일 필드만 추출
+        String psCommand = String.format("(Get-CimInstance Win32_Process -Filter \"ProcessId = %d\").CommandLine", pid);
+
+        ProcessBuilder pb = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCommand);
+        pb.redirectErrorStream(true);
+
+        StringBuilder output = new StringBuilder();
+        try {
+            Process process = pb.start();
+
+            // 한글 인코딩 깨짐 및 버퍼 행(hang) 방지를 위한 Reader 처리
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    output.append(line).append(" ");
+                }
+            }
+
+            // 스케줄러 스레드 블로킹 방지를 위한 타임아웃(2초) 설정
+            boolean finished = process.waitFor(2, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                log.warn("PowerShell commandLine query timed out for pid={}", pid);
+                return null;
+            }
+
+            return output.toString().trim();
+        } catch (Exception e) {
+            log.error("Failed to execute PowerShell for pid={}: {}", pid, e.getMessage());
+            return null;
+        }
     }
 
     /**
@@ -251,9 +313,12 @@ public class ProcessService {
             }
             pb.directory(batchDirectory);
 
-            File logFile = new File(processInfo.getBatchDir(), "batch_exec.log");
-            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
-            pb.redirectError(ProcessBuilder.Redirect.appendTo(logFile));
+//            File logFile = new File(processInfo.getBatchDir(), "batch_exec.log");
+//            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
+//            pb.redirectError(ProcessBuilder.Redirect.appendTo(logFile));
+
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
 
             pb.start();
             log.info("Process Started Command Sent: {}", processInfo.getProcessName());
@@ -292,50 +357,53 @@ public class ProcessService {
         processStatusService.checkStoppingStatus(port);
 
         // ======================= [무중단 패치 검증 로직 시작] =======================
-        String currentGroup = processInfo.getProcessGroupName();
+        if(isGroupControlEnabled){
+            String currentGroup = processInfo.getProcessGroupName();
 
-        // processGroupName이 설정되어 있는 경우에만 그룹 체크 수행
-        if (currentGroup != null && !currentGroup.trim().isEmpty()) {
-            List<ProcessInfo> allProcessList = processInfoRepository.findAll();
+            // processGroupName이 설정되어 있는 경우에만 그룹 체크 수행
+            if (currentGroup != null && !currentGroup.trim().isEmpty()) {
+                List<ProcessInfo> allProcessList = processInfoRepository.findAll();
 
-            // 1. 현재 프로세스와 동일한 그룹을 가진 프로세스 목록 수집
-            List<ProcessInfo> sameGroupProcesses = new ArrayList<>();
-            for (ProcessInfo item : allProcessList) {
-                if (item.getPort() != null && currentGroup.equals(item.getProcessGroupName())) {
-                    sameGroupProcesses.add(item);
-                }
-            }
-
-            // 2. 동일 그룹 프로세스가 2개 이상일 때만 다른 프로세스들의 상태 검사
-            if (sameGroupProcesses.size() > 1) {
-                boolean hasOtherRunningProcess = false;
-
-                for (ProcessInfo groupItem : sameGroupProcesses) {
-                    // 본인 포트는 검사 대상에서 제외
-                    if (groupItem.getPort().equals(port)) {
-                        continue;
+                // 1. 현재 프로세스와 동일한 그룹을 가진 프로세스 목록 수집
+                List<ProcessInfo> sameGroupProcesses = new ArrayList<>();
+                for (ProcessInfo item : allProcessList) {
+                    if (item.getPort() != null && currentGroup.equals(item.getProcessGroupName())) {
+                        sameGroupProcesses.add(item);
                     }
+                }
 
-                    // 다른 프로세스의 상태 조회
-                    Optional<ProcessStatus> otherStatusOpt = processStatusRepository.findByPort(groupItem.getPort());
-                    if (otherStatusOpt.isPresent()) {
-                        ProcessStatus otherStatus = otherStatusOpt.get();
-                        // 실행 중(Running) 상태인 다른 프로세스가 있는지 확인
-                        if (ProcessState.RUNNING.getValue().equals(otherStatus.getStatus())) {
-                            hasOtherRunningProcess = true;
-                            break; // 하나라도 실행 중인 것을 확인했으므로 탐색 종료
+                // 2. 동일 그룹 프로세스가 2개 이상일 때만 다른 프로세스들의 상태 검사
+                if (sameGroupProcesses.size() > 1) {
+                    boolean hasOtherRunningProcess = false;
+
+                    for (ProcessInfo groupItem : sameGroupProcesses) {
+                        // 본인 포트는 검사 대상에서 제외
+                        if (groupItem.getPort().equals(port)) {
+                            continue;
+                        }
+
+                        // 다른 프로세스의 상태 조회
+                        Optional<ProcessStatus> otherStatusOpt = processStatusRepository.findByPort(groupItem.getPort());
+                        if (otherStatusOpt.isPresent()) {
+                            ProcessStatus otherStatus = otherStatusOpt.get();
+                            // 실행 중(Running) 상태인 다른 프로세스가 있는지 확인
+                            if (ProcessState.RUNNING.getValue().equals(otherStatus.getStatus())) {
+                                hasOtherRunningProcess = true;
+                                break; // 하나라도 실행 중인 것을 확인했으므로 탐색 종료
+                            }
                         }
                     }
-                }
 
-                // 본인 외에 Running 중인 프로세스가 하나도 없다면 종료 차단
-                if (!hasOtherRunningProcess) {
-                    throw new IllegalStateException(
-                            "해당 프로세스 그룹(" + currentGroup + ")에서 현재 실행 중인 마지막 프로세스이므로 무중단 패치를 위해 종료할 수 없습니다."
-                    );
+                    // 본인 외에 Running 중인 프로세스가 하나도 없다면 종료 차단
+                    if (!hasOtherRunningProcess) {
+                        throw new IllegalStateException(
+                                "해당 프로세스 그룹(" + currentGroup + ")에서 현재 실행 중인 마지막 프로세스이므로 무중단 패치를 위해 종료할 수 없습니다."
+                        );
+                    }
                 }
             }
         }
+
         // ======================= [무중단 패치 검증 로직 끝] =======================
 
         try {
@@ -361,9 +429,12 @@ public class ProcessService {
                 }
                 pb.directory(batchDirectory);
 
-                File logFile = new File(processInfo.getBatchDir(), "batch_exec.log");
-                pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
-                pb.redirectError(ProcessBuilder.Redirect.appendTo(logFile));
+//                File logFile = new File(processInfo.getBatchDir(), "batch_exec.log");
+//                pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
+//                pb.redirectError(ProcessBuilder.Redirect.appendTo(logFile));
+
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                pb.redirectError(ProcessBuilder.Redirect.DISCARD);
 
                 pb.start();
             } else {
@@ -559,6 +630,7 @@ public class ProcessService {
                 processStatusHistoryRepository.save(processStatusHistory);
             }
             processStatusRepository.save(processStatus);
+
         }
     }
 }
